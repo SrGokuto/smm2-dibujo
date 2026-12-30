@@ -5,7 +5,9 @@ Dibuja una imagen en el lienzo de comentarios de Super Mario Maker 2 que corre e
 Funciona en Linux (X11) y en Windows.
 
 Cómo funciona
-  1. Convierte la imagen a los 17 colores de la paleta del juego (320 x 180 píxeles).
+  1. Convierte la imagen a los 17 colores de la paleta del juego (320 x 180 píxeles) en CIELAB:
+     color sólido por bloques de 4x con tonos de referencia por familia de color, o con
+     tramado opcional (--tramado floyd/atkinson/bayer) para degradados y fotos.
   2. Lee el lienzo actual con una captura de pantalla.
   3. Dibuja con el lápiz de 1 px solo lo que falta, por filas, un color a la vez.
      Borra con el borrador de 1 px lo que sobra.
@@ -14,7 +16,8 @@ Cómo funciona
 Requisitos
   - Pillow y numpy (pip install -r requirements.txt).
   - Linux: sesión X11, python-xlib y xdotool. i3-msg es opcional (cambia de workspace).
-  - Windows: nada más; usa la API de Windows con ctypes.
+  - Windows: pywin32 y mss (pip install -r requirements.txt); usa PrintWindow para capturar
+    la ventana y la API de Win32 para el mouse.
   - Ryujinx en pantalla completa (F11), sin barra de menú ni barra de estado visibles.
   - Ryujinx con "acceso directo al mouse" DESACTIVADO (así el clic izquierdo es toque de pantalla).
   - El juego abierto en la pantalla de dibujo de comentarios.
@@ -26,7 +29,9 @@ Durante el dibujo no muevas el mouse: si el script detecta movimiento, se detien
 Ctrl+C también lo detiene de forma segura (suelta el botón del mouse).
 """
 import argparse
+import ctypes
 import json
+import math
 import os
 import subprocess
 import sys
@@ -37,6 +42,26 @@ import numpy as np
 from PIL import Image, ImageOps
 
 ES_WINDOWS = sys.platform.startswith("win")
+if ES_WINDOWS:
+    try:
+        import mss
+        import win32api
+        import win32con
+        import win32gui
+        import win32ui
+        WIN_LIBS_OK = True
+    except ImportError:
+        WIN_LIBS_OK = False
+else:
+    WIN_LIBS_OK = False
+
+
+def _safe_print(*a, **kw):
+    """print() tolerante a títulos de ventana con caracteres que la consola Windows no codifica."""
+    try:
+        print(*a, **kw)
+    except UnicodeEncodeError:
+        print(*(str(x).encode("ascii", "replace").decode() for x in a), **kw)
 
 # --------------------------------------------------------------------------------------
 # Constantes del juego
@@ -108,23 +133,28 @@ def _srgb_a_lab(rgb):
 
 # Tonos de referencia: además de su RGB exacto, cada color de la paleta "atrae" estos tonos.
 # La paleta de SMM2 tiene huecos grandes (no hay piel, celeste ni rosa medio), y la distancia
-# pura en CIELAB manda, por ejemplo, la piel al café. Con estas referencias cae en el crema.
+# pura en CIELAB manda, por ejemplo, la piel al café o un azul medio a la lila. Estas
+# referencias describen cada familia de color (piel, marrones, azules medios, rojos oscuros,
+# verdes apagados...) para que el color de origen más cercano a cada referencia herede su
+# color de paleta. Están repartidas para que ninguna invada la familia vecina: los rojos
+# oscuros saturan a rojo_oscuro y no al café, y los azules medios al azul y no a la lila.
 REFERENCIAS = {
-    "rojo":         [(236, 12, 36), (220, 40, 40)],
-    "rojo_oscuro":  [(172, 4, 28), (140, 20, 20)],
-    "crema":        [(255, 224, 189), (252, 216, 168), (244, 188, 140), (230, 170, 120)],
-    "cafe":         [(160, 110, 60), (148, 68, 28), (120, 80, 40), (108, 44, 20)],
-    "naranja":      [(255, 140, 0), (236, 148, 12)],
+    "rojo":         [(236, 12, 36), (220, 40, 40), (236, 52, 52), (235, 60, 75), (250, 70, 80)],
+    "rojo_oscuro":  [(172, 4, 28), (140, 20, 20), (190, 25, 35), (150, 20, 30), (120, 12, 22), (105, 8, 18)],
+    "crema":        [(255, 224, 189), (252, 216, 168), (244, 188, 140), (230, 170, 120), (255, 200, 180)],
+    "cafe":         [(160, 110, 60), (148, 68, 28), (120, 80, 40), (135, 90, 55)],
+    "naranja":      [(255, 140, 0), (236, 148, 12), (245, 160, 40)],
     "amarillo":     [(250, 230, 60), (244, 212, 4)],
-    "verde":        [(40, 220, 60), (120, 230, 80)],
-    "cian":         [(100, 200, 255), (60, 196, 236), (4, 164, 220)],
-    "azul":         [(40, 60, 200), (20, 40, 140)],
+    "verde":        [(40, 220, 60), (120, 230, 80), (170, 225, 90)],
+    "verde_oscuro": [(40, 150, 60), (30, 130, 45)],
+    "cian":         [(100, 200, 255), (60, 196, 236), (4, 164, 220), (0, 160, 170), (0, 128, 128)],
+    "azul":         [(40, 60, 200), (20, 40, 140), (60, 90, 220), (85, 115, 232), (110, 140, 245)],
     "rosado":       [(255, 170, 200), (248, 160, 180), (240, 120, 160)],
     "magenta":      [(200, 40, 140)],
-    "morado":       [(120, 40, 160)],
-    "lila":         [(180, 120, 220)],
-    "gris":         [(128, 128, 128), (200, 200, 200)],
-    "negro":        [(30, 30, 30)],
+    "morado":       [(120, 40, 160), (100, 35, 145)],
+    "lila":         [(180, 120, 220), (160, 105, 225)],
+    "gris":         [(128, 128, 128), (200, 200, 200), (150, 150, 150)],
+    "negro":        [(30, 30, 30), (45, 45, 50)],
 }
 
 
@@ -141,67 +171,241 @@ def _prototipos(permitidos, mapa_extra):
     return _srgb_a_lab(np.array(rgb)), np.array(idx)
 
 
-def cuantizar(rgb, permitidos, tramado, mapa_extra=()):
-    """rgb (h,w,3) uint8 -> índices de la paleta (h,w). Vecino más cercano en CIELAB entre
-    los colores de la paleta y sus tonos de referencia."""
-    lab_pro, idx_pro = _prototipos(permitidos, mapa_extra)
-    lab = _srgb_a_lab(rgb)
-    h, w, _ = lab.shape
-    if not tramado:
-        out = np.empty((h, w), dtype=np.int64)
-        for y0 in range(0, h, 64):  # por bloques de filas para no usar mucha memoria
-            d = ((lab[y0:y0 + 64, :, None, :] - lab_pro[None, None, :, :]) ** 2).sum(-1)
-            out[y0:y0 + 64] = idx_pro[d.argmin(-1)]
-        return out
-    lab_pal = _srgb_a_lab(RGB[permitidos])
-    out = np.zeros((h, w), dtype=np.int64)
-    lab = lab.copy()
-    for y in range(h):
-        for x in range(w):
-            v = lab[y, x]
-            k = int(((lab_pal - v) ** 2).sum(-1).argmin())
-            out[y, x] = permitidos[k]
-            e = v - lab_pal[k]
-            if x + 1 < w:
-                lab[y, x + 1] += e * 7 / 16
-            if y + 1 < h:
-                if x > 0:
-                    lab[y + 1, x - 1] += e * 3 / 16
-                lab[y + 1, x] += e * 5 / 16
-                if x + 1 < w:
-                    lab[y + 1, x + 1] += e * 1 / 16
+def _cuantizar_lab(lab, lab_pro, idx_pro, lote=16):
+    """Vecino más cercano en CIELAB por bloques de filas para no usar mucha memoria."""
+    h = lab.shape[0]
+    out = np.empty(lab.shape[:2], dtype=np.int64)
+    for y0 in range(0, h, lote):
+        d = ((lab[y0:y0 + lote, :, None, :] - lab_pro[None, None, :, :]) ** 2).sum(-1)
+        out[y0:y0 + lote] = idx_pro[d.argmin(-1)]
     return out
 
 
-def limpiar_bordes(idx, rgb, umbral=20.0, max_franja=3):
-    """Franja fina (1-3 px) de un color entre dos colores distintos, cuyo tono es solo la mezcla
-    de ambos (antialiasing): cada píxel toma el color del lado al que más se parece.
-    Se mide en RGB, que es donde ocurre la mezcla. Una línea real de otro color no está sobre
-    esa mezcla y se conserva."""
+def cuantizar(rgb, permitidos, mapa_extra=()):
+    """rgb (h,w,3) -> índices de la paleta (h,w). Color sólido: vecino más cercano en CIELAB
+    entre los colores de la paleta y sus tonos de referencia (más el --mapa)."""
+    lab_pro, idx_pro = _prototipos(permitidos, mapa_extra)
+    return _cuantizar_lab(_srgb_a_lab(np.asarray(rgb, dtype=np.float64)), lab_pro, idx_pro)
+
+
+def _srgb_a_lineal(rgb):
+    """sRGB 0..255 -> luz lineal 0..1."""
+    c = np.asarray(rgb, dtype=np.float64) / 255.0
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+# Matriz sRGB lineal -> XYZ (la misma que usa _srgb_a_lab), para clasificar dentro del bucle.
+_M_XYZ = ((0.4124564, 0.3575761, 0.1804375),
+          (0.2126729, 0.7151522, 0.0721750),
+          (0.0193339, 0.1191920, 0.9503041))
+
+
+def _difundir_error(rgb, lab_pro, idx_pro, metodo):
+    """Tramado por difusión de error en luz lineal, en serpentina (una fila de izquierda a
+    derecha y la siguiente al revés).
+
+    El error se reparte en luz lineal porque mezclar dos colores en el lienzo (tinta y papel,
+    o dos colores de paleta) es una media de luz, no de CIELAB. En cambio, el color que se
+    elige en cada píxel es el del prototipo CIELAB más cercano al color actual: así las
+    referencias y --mapa orientan la elección (piel -> crema, azul medio -> azul) igual que
+    en color sólido, y el error que sobra se encarga de acercar el tono medio."""
+    pro = [(float(L), float(a), float(b), int(k)) for (L, a, b), k in zip(lab_pro, idx_pro)]
+    pal = _srgb_a_lineal(RGB).tolist()
+    h, w, _ = rgb.shape
+    estado = _srgb_a_lineal(rgb).tolist()
+    out = [[0] * w for _ in range(h)]
+    m0, m1, m2 = _M_XYZ
+    cbrt = math.cbrt
+    for y in range(h):
+        fila = estado[y]
+        par = (y % 2) == 0
+        xs = range(w) if par else range(w - 1, -1, -1)
+        dx = 1 if par else -1
+        for x in xs:
+            r, g, b = fila[x]
+            rc = 0.0 if r < 0.0 else (1.0 if r > 1.0 else r)
+            gc = 0.0 if g < 0.0 else (1.0 if g > 1.0 else g)
+            bc = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
+            xx = (m0[0] * rc + m0[1] * gc + m0[2] * bc) / 0.95047
+            yy = m1[0] * rc + m1[1] * gc + m1[2] * bc
+            zz = (m2[0] * rc + m2[1] * gc + m2[2] * bc) / 1.08883
+            fx = cbrt(xx) if xx > 0.008856 else 7.787 * xx + 16.0 / 116.0
+            fy = cbrt(yy) if yy > 0.008856 else 7.787 * yy + 16.0 / 116.0
+            fz = cbrt(zz) if zz > 0.008856 else 7.787 * zz + 16.0 / 116.0
+            L = 116.0 * fy - 16.0
+            a = 500.0 * (fx - fy)
+            bb = 200.0 * (fy - fz)
+            mejor, k = 1e300, 0
+            for Lp, ap, bp, kp in pro:
+                dL = L - Lp
+                da = a - ap
+                db = bb - bp
+                d = dL * dL + da * da + db * db
+                if d < mejor:
+                    mejor, k = d, kp
+            out[y][x] = k
+            pr, pg, pb = pal[k]
+            er, eg, eb = r - pr, g - pg, b - pb
+            if metodo == "atkinson":
+                # 6 vecinos a 1/8: se descarta el 25% del error; quedan menos puntos y más
+                # contraste
+                vecinos = ((dx, 0, 1 / 8), (2 * dx, 0, 1 / 8), (-dx, 1, 1 / 8),
+                           (0, 1, 1 / 8), (dx, 1, 1 / 8), (0, 2, 1 / 8))
+            else:
+                # Floyd-Steinberg: 7/16 adelante, 3/16 abajo-atrás, 5/16 abajo, 1/16 abajo-delante
+                vecinos = ((dx, 0, 7 / 16), (-dx, 1, 3 / 16), (0, 1, 5 / 16), (dx, 1, 1 / 16))
+            for ddx, ddy, peso in vecinos:
+                xd = x + ddx
+                yd = y + ddy
+                if 0 <= xd < w and yd < h:
+                    dest = estado[yd][xd]
+                    dest[0] += er * peso
+                    dest[1] += eg * peso
+                    dest[2] += eb * peso
+    return np.array(out, dtype=np.int64)
+
+
+def _matriz_bayer(n=8):
+    m = np.array([[0, 2], [3, 1]], dtype=np.float64)
+    while m.shape[0] < n:
+        m = np.block([[4 * m, 4 * m + 2], [4 * m + 3, 4 * m + 1]])
+    return (m + 0.5) / (n * n)
+
+
+def _tramar_bayer(rgb, permitidos, n=8):
+    """Trama ordenada: para cada píxel se elige la pareja de colores de la paleta cuya mezcla
+    en luz lineal mejor aproxima su color, y la matriz de Bayer decide cuál de los dos toca.
+    El resultado es un patrón regular de dos colores por zona, sin difusión de error."""
+    cand = np.array(permitidos, dtype=np.int64)
+    pal = _srgb_a_lineal(RGB[cand].astype(np.float64))
+    objetivo = _srgb_a_lineal(rgb)
+    h, w, _ = objetivo.shape
+    if len(cand) == 1:
+        return np.full((h, w), cand[0], dtype=np.int64)
+    ia, ib = np.triu_indices(len(cand), 1)
+    A, B = pal[ia], pal[ib]
+    AB = B - A
+    den = (AB ** 2).sum(-1) + 1e-12
+    bm = _matriz_bayer(n)
+    ys, xs = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
+    umbral = bm[ys % n, xs % n].reshape(-1)
+    plano = objetivo.reshape(-1, 3)
+    salida = np.empty(len(plano), dtype=np.int64)
+    for i0 in range(0, len(plano), 1024):
+        v = plano[i0:i0 + 1024, None, :]
+        t = ((v - A[None]) * AB[None]).sum(-1) / den[None]
+        tc = np.clip(t, 0.0, 1.0)
+        proy = A[None] + tc[..., None] * AB[None]
+        error = ((v - proy) ** 2).sum(-1)
+        j = error.argmin(-1)
+        tt = tc[np.arange(len(j)), j]
+        salida[i0:i0 + 1024] = np.where(umbral[i0:i0 + 1024] < tt, cand[ib[j]], cand[ia[j]])
+    return salida.reshape(h, w)
+
+
+def tramar(rgb, permitidos, mapa_extra=(), metodo="floyd"):
+    """rgb (h,w,3) -> índices de la paleta (h,w) con tramado ('floyd', 'atkinson' o 'bayer')."""
+    if metodo not in ("floyd", "atkinson", "bayer"):
+        raise ValueError(f"Método de tramado desconocido: {metodo!r}")
+    if metodo == "bayer":
+        return _tramar_bayer(rgb, permitidos)
+    lab_pro, idx_pro = _prototipos(permitidos, mapa_extra)
+    return _difundir_error(np.asarray(rgb, dtype=np.float64), lab_pro, idx_pro, metodo)
+
+
+def limpiar_bordes(idx, rgb, lab_pro, idx_pro, umbral=15.0, margen=2.0, max_franja=2):
+    """Quita las franjas finas (1-2 px) que deja el antialiasing al reducir la imagen.
+
+    Un píxel es dudoso si su color de origen queda lejos del prototipo de su color asignado
+    (es una mezcla, no un color real) y además está en una franja fina en horizontal y en
+    vertical. Primero se reasigna al vecino cuyo color de origen se le parece más; si no hay
+    uno claramente más cercano, toma el color más repetido entre sus vecinos. Los colores
+    reales (cerca de algún prototipo de su color) no se tocan, así que una línea fina legítima
+    se conserva. Se mide en CIELAB, que es donde se decidió el color."""
     out = idx.copy()
-    for transpuesto in (False, True):
-        I = out.T if transpuesto else out          # vista: escribir en I modifica out
-        R = rgb.transpose(1, 0, 2) if transpuesto else rgb
-        n = I.shape[1]
-        for y in range(I.shape[0]):
-            fila = I[y].copy()
-            cortes = np.flatnonzero(np.diff(fila)) + 1
-            inicios = np.concatenate(([0], cortes))
-            fines = np.concatenate((cortes, [n]))
-            for i, j in zip(inicios, fines):
-                if i == 0 or j == n or j - i > max_franja:
+    h, w = out.shape
+    lab = _srgb_a_lab(rgb)
+    lab_pro = np.asarray(lab_pro)
+    idx_pro = np.asarray(idx_pro)
+    propio = np.zeros((h, w), dtype=np.float64)
+    for k in np.unique(out):
+        seleccion = out == k
+        pr = lab_pro[idx_pro == k]
+        if not len(pr):
+            continue
+        v = lab[seleccion]
+        d = np.full(len(v), np.inf)
+        for p in pr:
+            d = np.minimum(d, ((v - p) ** 2).sum(-1))
+        propio[seleccion] = np.sqrt(d)
+
+    def franjas_finas():
+        rh = np.empty((h, w), dtype=np.int16)
+        for y in range(h):
+            fila = out[y]
+            cortes = np.flatnonzero(fila[1:] != fila[:-1]) + 1
+            for a, b in zip(np.concatenate(([0], cortes)), np.concatenate((cortes, [w]))):
+                rh[y, a:b] = b - a
+        rv = np.empty((h, w), dtype=np.int16)
+        for x in range(w):
+            col = out[:, x]
+            cortes = np.flatnonzero(col[1:] != col[:-1]) + 1
+            for a, b in zip(np.concatenate(([0], cortes)), np.concatenate((cortes, [h]))):
+                rv[a:b, x] = b - a
+        return (rh <= max_franja) & (rv <= max_franja)
+
+    def vecinos(y, x):
+        for yy in range(max(0, y - 1), min(h, y + 2)):
+            for xx in range(max(0, x - 1), min(w, x + 2)):
+                yield yy, xx
+
+    for _ in range(2):  # al vecino de color de origen más parecido
+        candidatos = (propio > umbral) & franjas_finas()
+        nuevo = out.copy()
+        cambios = 0
+        for y, x in zip(*np.where(candidatos)):
+            p = out[y, x]
+            mejor_d, mejor_k = np.inf, None
+            for yy, xx in vecinos(y, x):
+                k = out[yy, xx]
+                if k == p:
                     continue
-                A, B, P = fila[i - 1], fila[j], fila[i]
-                if A == B or P == A or P == B:
-                    continue
-                a, b = R[y, i - 1], R[y, j]
-                ab = b - a
-                den = max(float((ab ** 2).sum()), 1e-9)
-                tramo = R[y, i:j]
-                t = np.clip(((tramo - a) * ab).sum(-1) / den, 0, 1)
-                dist = np.sqrt(((a + t[:, None] * ab - tramo) ** 2).sum(-1))
-                if (dist <= umbral).all():
-                    I[y, i:j] = np.where(t < 0.5, A, B)
+                d = float(np.sqrt(((lab[yy, xx] - lab[y, x]) ** 2).sum()))
+                if d < mejor_d:
+                    mejor_d, mejor_k = d, k
+            if mejor_k is not None and mejor_d + margen < propio[y, x]:
+                nuevo[y, x] = mejor_k
+                cambios += 1
+        out = nuevo
+        if not cambios:
+            break
+
+    for _ in range(2):  # los que sigan dudosos: color más repetido entre los vecinos
+        candidatos = (propio > umbral) & franjas_finas()
+        nuevo = out.copy()
+        cambios = 0
+        for y, x in zip(*np.where(candidatos)):
+            p = out[y, x]
+            votos = {}
+            for yy, xx in vecinos(y, x):
+                k = int(out[yy, xx])
+                if k != p:
+                    votos[k] = votos.get(k, 0) + 1
+            if not votos:
+                continue
+            maximo = max(votos.values())
+            empatados = [k for k, v in votos.items() if v == maximo]
+            if len(empatados) > 1:
+                def dist_min(k):
+                    return min(float(((lab[yy, xx] - lab[y, x]) ** 2).sum())
+                               for yy, xx in vecinos(y, x) if out[yy, xx] == k)
+                empatados.sort(key=dist_min)
+            if maximo >= 2 or len(votos) == 1:
+                nuevo[y, x] = empatados[0]
+                cambios += 1
+        out = nuevo
+        if not cambios:
+            break
     return out
 
 
@@ -238,30 +442,51 @@ def preparar_objetivo(args):
         except ValueError:
             sys.exit(f"Regla de --mapa inválida: {regla!r} (formato: R,G,B=color)")
 
-    # Sin tramado: se convierte a la paleta a 4x y cada píxel final toma el color más repetido
-    # de su bloque. Así los bordes mezclados (piel + contorno negro) no generan colores falsos.
-    # Nunca se agranda con un filtro que genere halos: el factor solo baja si la imagen es chica.
-    f = 1 if (args.pixelado or args.tramado) else max(1, min(4, iw // w, ih // h))
-    if args.pixelado:
-        filtro = Image.NEAREST
-    elif iw >= w * f and ih >= h * f:
-        filtro = Image.BOX       # reducir: promedio, sin halos
+    if args.tramado:
+        filtro = Image.NEAREST if args.pixelado else (
+            Image.BOX if iw >= w and ih >= h else Image.BILINEAR)
+        im = im.resize((w, h), filtro)
+        if args.ajuste == "cubrir":
+            x0, y0 = (w - caja_w) // 2, (h - caja_h) // 2
+            im = im.crop((x0, y0, x0 + caja_w, y0 + caja_h))
+            w, h = caja_w, caja_h
+        rgb = np.asarray(im, dtype=np.float64)
+        idx = tramar(rgb, permitidos, mapa_extra, args.tramado)
     else:
-        filtro = Image.BILINEAR  # agrandar: sin sobreoscilaciones
-    im = im.resize((w * f, h * f), filtro)
-    if args.ajuste == "cubrir":
-        x0, y0 = (w - caja_w) // 2 * f, (h - caja_h) // 2 * f
-        im = im.crop((x0, y0, x0 + caja_w * f, y0 + caja_h * f))
-        w, h = caja_w, caja_h
-    idx = cuantizar(np.asarray(im), permitidos, args.tramado, mapa_extra)
-    if f > 1:
-        bloques = idx.reshape(h, f, w, f)
-        votos = np.stack([(bloques == k).sum(axis=(1, 3)) for k in range(len(PALETA))])
-        idx = votos.argmax(0)
-    if not args.tramado and not args.sin_limpiar_bordes:
-        # la mezcla de colores (antialiasing) ocurre en RGB, así que se mide en RGB
-        rgb_final = np.asarray(im.resize((w, h), Image.BOX)).astype(np.float64)
-        idx = limpiar_bordes(idx, rgb_final)
+        # Color sólido: se cuantiza a 4x y cada píxel final toma el color más votado de su
+        # bloque. En empate decide el color de paleta más cercano en CIELAB al color medio del
+        # bloque, no el orden de la paleta. Así los bordes mezclados no inventan colores.
+        # Nunca se agranda con un filtro que genere halos: el factor es 4 (o 1 en pixel art).
+        f = 1 if args.pixelado else 4
+        if args.pixelado:
+            filtro = Image.NEAREST
+        elif iw >= w * f and ih >= h * f:
+            filtro = Image.BOX       # reducir: promedio, sin halos
+        else:
+            filtro = Image.BILINEAR  # agrandar: sin sobreoscilaciones
+        im = im.resize((w * f, h * f), filtro)
+        if args.ajuste == "cubrir":
+            x0, y0 = (w - caja_w) // 2 * f, (h - caja_h) // 2 * f
+            im = im.crop((x0, y0, x0 + caja_w * f, y0 + caja_h * f))
+            w, h = caja_w, caja_h
+        rgb_hi = np.asarray(im, dtype=np.float64)
+        lab_pro, idx_pro = _prototipos(permitidos, mapa_extra)
+        idx_hi = _cuantizar_lab(_srgb_a_lab(rgb_hi), lab_pro, idx_pro)
+        if f > 1:
+            bloques = idx_hi.reshape(h, f, w, f)
+            votos = np.stack([(bloques == k).sum(axis=(1, 3)) for k in permitidos])
+            rgb_final = rgb_hi.reshape(h, f, w, f, 3).mean(axis=(1, 3))
+            media = _srgb_a_lab(rgb_final)
+            cand = np.array(permitidos, dtype=np.int64)
+            pal_lab = _srgb_a_lab(RGB[cand].astype(np.float64))
+            d = ((media[:, :, None, :] - pal_lab[None, None, :, :]) ** 2).sum(-1)
+            d[votos.transpose(1, 2, 0) != votos.max(0)[:, :, None]] = np.inf
+            idx = cand[d.argmin(-1)]
+        else:
+            idx = idx_hi
+            rgb_final = rgb_hi
+        if not args.sin_limpiar_bordes:
+            idx = limpiar_bordes(idx, rgb_final, lab_pro, idx_pro)
 
     px = args.x if args.x is not None else (LIENZO_W - w) // 2
     py = args.y if args.y is not None else (LIENZO_H - h) // 2
@@ -346,69 +571,160 @@ class SistemaX11:
 
 
 class SistemaWindows:
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
-
     def __init__(self):
-        import ctypes
-        from ctypes import wintypes
-        self.ct, self.wt = ctypes, wintypes
+        if not WIN_LIBS_OK:
+            sys.exit("En Windows faltan librerías: ejecuta  pip install pywin32 mss pillow numpy")
         # Coordenadas en píxeles físicos aunque Windows tenga escalado (125 %, 150 %, ...)
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except (AttributeError, OSError):
             ctypes.windll.user32.SetProcessDPIAware()
-        self.u = ctypes.windll.user32
+        self.hwnd = None
 
     def buscar(self, titulo):
-        patron = re.compile(titulo, re.IGNORECASE)
-        encontrada = []
-        PROTO = self.ct.WINFUNCTYPE(self.wt.BOOL, self.wt.HWND, self.wt.LPARAM)
+        """Busca la ventana del juego de Ryujinx.
+
+        Acepta un regex (p. ej. "Ryujinx" o "Ryujinx.*MARIO MAKER 2"), ignora la ventana
+        de consola/log de Ryujinx y prefiere la ventana grande del juego. En Windows el
+        título del juego trae saltos de línea, por eso se compila con re.DOTALL.
+        """
+        try:
+            patron = re.compile(titulo, re.IGNORECASE | re.DOTALL)
+        except re.error:
+            patron = re.compile(re.escape(titulo), re.IGNORECASE | re.DOTALL)
+        candidatos = []
 
         def revisar(hwnd, _):
-            if self.u.IsWindowVisible(hwnd):
-                n = self.u.GetWindowTextLengthW(hwnd)
-                buf = self.ct.create_unicode_buffer(n + 1)
-                self.u.GetWindowTextW(hwnd, buf, n + 1)
-                if patron.search(buf.value):
-                    encontrada.append(hwnd)
-                    return False
+            if not (win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)):
+                return True
+            try:
+                title = win32gui.GetWindowText(hwnd)
+            except Exception:
+                return True
+            if not title or not patron.search(title):
+                return True
+            try:
+                cls = win32gui.GetClassName(hwnd)
+            except Exception:
+                cls = ""
+            if cls in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
+                return True  # consola clásica o Windows Terminal
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            w, h = right - left, bottom - top
+            if w < 320 or h < 180:
+                return True  # ventana minúscula/minimizada
+            tl = title.lower()
+            es_consola = any(k in tl for k in ("console", "consola", "log de", "ryujinx.exe"))
+            score = w * h
+            if "mario maker" in tl:
+                score += 10_000_000  # el título del juego manda
+            if not es_consola:
+                score += 1_000_000
+            candidatos.append((score, hwnd, title))
             return True
-        self.u.EnumWindows(PROTO(revisar), 0)
-        return encontrada[0] if encontrada else None
+
+        win32gui.EnumWindows(revisar, None)
+        if not candidatos:
+            return None
+        candidatos.sort(key=lambda c: c[0], reverse=True)
+        for _, hwnd, title in candidatos:
+            _safe_print(f"Ventana candidata: {title!r}")
+        _, hwnd, title = candidatos[0]
+        _safe_print(f"Usando ventana: {title!r}")
+        self.hwnd = hwnd
+        return hwnd
 
     def geometria(self, hwnd):
-        """Área cliente (sin bordes ni título) en coordenadas de pantalla."""
-        r = self.wt.RECT()
-        self.u.GetClientRect(hwnd, self.ct.byref(r))
-        p = self.wt.POINT(0, 0)
-        self.u.ClientToScreen(hwnd, self.ct.byref(p))
-        return p.x, p.y, r.right - r.left, r.bottom - r.top
+        """Rectángulo de la ventana en coordenadas de pantalla: x, y, ancho, alto."""
+        self.hwnd = hwnd
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        return left, top, right - left, bottom - top
+
+    def _capturar_printwindow(self, w, h):
+        """Captura el contenido de la ventana aunque esté tapada por otra. Devuelve RGB o None."""
+        hwndDC = srcDC = memDC = bmp = None
+        try:
+            hwndDC = win32gui.GetWindowDC(self.hwnd)
+            srcDC = win32ui.CreateDCFromHandle(hwndDC)
+            memDC = srcDC.CreateCompatibleDC()
+            bmp = win32ui.CreateBitmap()
+            bmp.CreateCompatibleBitmap(srcDC, w, h)
+            memDC.SelectObject(bmp)
+            if not ctypes.windll.user32.PrintWindow(self.hwnd, memDC.GetSafeHdc(), 2):
+                return None
+            bits = bmp.GetBitmapBits(True)
+            arr = np.frombuffer(bits, dtype=np.uint8).reshape(h, w, 4)[:, :, :3][:, :, ::-1]
+            return arr.copy()
+        except Exception:
+            return None
+        finally:
+            try:
+                if bmp is not None:
+                    win32gui.DeleteObject(bmp.GetHandle())
+            except Exception:
+                pass
+            try:
+                if memDC is not None:
+                    memDC.DeleteDC()
+                if srcDC is not None:
+                    srcDC.DeleteDC()
+                if hwndDC is not None:
+                    win32gui.ReleaseDC(self.hwnd, hwndDC)
+            except Exception:
+                pass
+
+    def _capturar_pantalla(self, x, y, w, h):
+        """Captura la región de pantalla que ocupa la ventana (necesita que esté visible)."""
+        with mss.MSS() as sct:
+            img = np.array(sct.grab({"left": int(x), "top": int(y), "width": int(w), "height": int(h)}))
+        return img[:, :, :3][:, :, ::-1].copy()  # BGRA -> RGB
 
     def capturar(self, x, y, w, h):
-        from PIL import ImageGrab
-        return ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).convert("RGB")
+        if self.hwnd:
+            left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
+            if (right - left, bottom - top) == (w, h):
+                img = self._capturar_printwindow(w, h)
+                if img is not None and img.any():
+                    return img
+        return self._capturar_pantalla(x, y, w, h)
 
     def activa(self, hwnd):
-        return self.u.GetForegroundWindow() == hwnd
+        return win32gui.GetForegroundWindow() == hwnd
 
     def enfocar(self, hwnd):
-        if self.u.IsIconic(hwnd):
-            self.u.ShowWindow(hwnd, 9)  # SW_RESTORE
-        # Windows solo deja traer una ventana al frente tras una entrada de teclado: se pulsa Alt
-        self.u.keybd_event(0x12, 0, 0, 0)
-        self.u.keybd_event(0x12, 0, 2, 0)
-        self.u.SetForegroundWindow(hwnd)
+        """Trae la ventana al frente. Windows solo deja usar SetForegroundWindow al proceso
+        que ya tiene el foco; si se lanzó desde una terminal, pulsar ALT desbloquea el cambio."""
+        for _ in range(3):
+            if win32gui.GetForegroundWindow() == hwnd:
+                return True
+            try:
+                if win32gui.IsIconic(hwnd):
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            if win32gui.GetForegroundWindow() == hwnd:
+                return True
+            try:
+                win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
+                win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                win32gui.SetForegroundWindow(hwnd)
+                win32gui.BringWindowToTop(hwnd)
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return win32gui.GetForegroundWindow() == hwnd
 
     def mover(self, x, y):
-        self.u.SetCursorPos(int(x), int(y))
+        win32api.SetCursorPos((int(x), int(y)))
 
     def boton(self, presionar):
-        self.u.mouse_event(self.MOUSEEVENTF_LEFTDOWN if presionar else self.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN if presionar else win32con.MOUSEEVENTF_LEFTUP,
+                             0, 0, 0, 0)
 
     def puntero(self):
-        p = self.wt.POINT()
-        self.u.GetCursorPos(self.ct.byref(p))
-        return p.x, p.y
+        return win32api.GetCursorPos()
 
     def workspace_actual(self):
         return None
@@ -439,7 +755,8 @@ class Ryujinx:
 
     def cargar_calibracion(self):
         try:
-            datos = json.load(open(RUTA_CALIBRACION))
+            with open(RUTA_CALIBRACION, encoding="utf-8") as f:
+                datos = json.load(f)
         except (OSError, ValueError):
             return False
         if not isinstance(datos.get(self.clave()), dict):
@@ -455,8 +772,11 @@ class Ryujinx:
         return True
 
     def guardar_calibracion(self):
+        if self.lineal is None:
+            return
         try:
-            datos = json.load(open(RUTA_CALIBRACION))
+            with open(RUTA_CALIBRACION, encoding="utf-8") as f:
+                datos = json.load(f)
         except (OSError, ValueError):
             datos = {}
         self.lineal["ajustes"] = {
@@ -464,7 +784,8 @@ class Ryujinx:
             "y": {str(q): int(v) for q, v in enumerate(self.iy) if v},
         }
         datos[self.clave()] = self.lineal
-        json.dump(datos, open(RUTA_CALIBRACION, "w"), indent=1)
+        with open(RUTA_CALIBRACION, "w", encoding="utf-8") as f:
+            json.dump(datos, f, indent=1)
 
     def geometria(self):
         self.wx, self.wy, self.ww, self.wh = self.so.geometria(self.wid)
@@ -491,7 +812,8 @@ class Ryujinx:
                 g = {}
                 for v in range(n):
                     lo, hi = c + v * k, c + (v + 1) * k
-                    g[v] = list(range(int(np.ceil(lo)), int(np.ceil(hi))))
+                    # un píxel de margen a cada lado: la rejilla del juego no es exactamente lineal
+                    g[v] = list(range(int(np.ceil(lo)) - 1, int(np.ceil(hi)) + 1))
                 return g
             cols = grupos(*self.lineal["x"], LIENZO_W)
             filas = grupos(*self.lineal["y"], LIENZO_H)
@@ -635,9 +957,12 @@ class Mano:
             if abs(x - self.ultima[0]) > 1 or abs(y - self.ultima[1]) > 1:
                 raise Interrumpido("Detecté movimiento del mouse. Me detuve para no dibujar donde no es.")
 
-    def _seguridad(self):
+    def _activa(self):
         if not self.ryu.activa():
             raise Interrumpido("La ventana de Ryujinx dejó de estar activa.")
+
+    def _seguridad(self):
+        self._activa()
         if self.ryu.geometria() != self.geom:
             raise Interrumpido("La ventana de Ryujinx cambió de posición o tamaño.")
 
@@ -652,6 +977,7 @@ class Mano:
             self.presionado = False
 
     def tocar(self, x, y):
+        self._activa()
         self.mover(x, y); time.sleep(self.t_mover)
         self.ryu.boton(True); self.presionado = True
         time.sleep(self.t_presion)
@@ -661,6 +987,7 @@ class Mano:
         """Tramo horizontal p0..p1 en la fila q. Los toques sueltos son exactos; en un arrastre el
         juego a veces no pinta el último píxel. Con rematar=True el extremo final se asegura con
         un toque (se usa en las rondas de corrección; en la primera ronda se omite por velocidad)."""
+        self._activa()
         if self.trazos % 40 == 0:
             self._seguridad()
         y = self.ryu.toque_y[q]
@@ -780,18 +1107,38 @@ def plan(objetivo, actual, pintar_blanco, capas=True):
     return tareas
 
 
+def _uniforme(objetivo, radio=1):
+    """Máscara de píxeles cuyo vecindario (radio x radio) tiene el mismo color objetivo."""
+    ok = np.ones((LIENZO_H, LIENZO_W), dtype=bool)
+    for dq in range(-radio, radio + 1):
+        for dp in range(-radio, radio + 1):
+            if dq == 0 and dp == 0:
+                continue
+            igual = np.ones_like(ok)  # los vecinos fuera del lienzo no cuentan
+            q0, q1 = max(0, -dq), min(LIENZO_H, LIENZO_H - dq)
+            p0, p1 = max(0, -dp), min(LIENZO_W, LIENZO_W - dp)
+            igual[q0:q1, p0:p1] = (objetivo[q0:q1, p0:p1] ==
+                                   objetivo[q0 + dq:q1 + dq, p0 + dp:p1 + dp])
+            ok &= igual
+    return ok
+
+
 def mover_cursor_juego(mano, objetivo, actual, pintar_blanco, desconocidos):
     """Toca un píxel ya correcto, lejos del cursor del juego, para que el cursor deje de tapar.
-    Pintar un píxel con el color que ya tiene (o borrar uno ya blanco) no cambia el dibujo."""
+    Usa el lápiz fino (1 píxel) con el color que el píxel ya tiene, así no cambia el dibujo.
+    No sirve el borrador: su goma pinta un bloque de 4x4 que el propio cursor taparía."""
     ys, xs = np.nonzero(desconocidos)
     y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
     correcto = (actual == objetivo)
     qq, pp = np.mgrid[0:LIENZO_H, 0:LIENZO_W]
     dist = np.maximum(np.maximum(y0 - qq, qq - y1), np.maximum(x0 - pp, pp - x1))
-    cand = correcto & (dist >= 15)
+    base = correcto & (dist >= 15)
+    cand = base & _uniforme(objetivo, 1)
+    if not cand.any():
+        cand = base
     if not cand.any():
         return False
-    # preferir píxeles blancos (borrador) si no se pinta el blanco, y cercanos al centro
+    # preferir píxeles blancos si no se pinta el blanco, y cercanos al centro
     pref = cand & (objetivo == BLANCO) if not pintar_blanco else cand
     if pref.any():
         cand = pref
@@ -799,10 +1146,7 @@ def mover_cursor_juego(mano, objetivo, actual, pintar_blanco, desconocidos):
     i = int(np.argmin((cq - 90) ** 2 + (cp - 160) ** 2))
     q, p = int(cq[i]), int(cp[i])
     k = int(objetivo[q, p])
-    if k == BLANCO and not pintar_blanco:
-        seleccionar(mano, "borrador")
-    else:
-        seleccionar(mano, "lapiz", k)
+    seleccionar(mano, "lapiz", k)
     mano.tocar(mano.ryu.toque_x[p], mano.ryu.toque_y[q])
     return True
 
@@ -839,8 +1183,9 @@ def calibrar(mano):
     actual, _ = leer_estado(mano, np.full((LIENZO_H, LIENZO_W), BLANCO), False)
     seleccionar(mano, "lapiz", NOMBRES.index("negro"))
     pendientes = []  # (eje, s_rel, fila/columna fija de búsqueda, zona)
+    # zonas disjuntas entre sí (si se cruzan, los puntos de una ensucian la lectura de la otra)
     zonas = (("x", (150, 8)), ("x", (150, 160)), ("x", (150, 302)),
-             ("y", (2, 140)), ("y", (90, 270)), ("y", (174, 140)))
+             ("y", (2, 140)), ("y", (90, 270)), ("y", (174, 60)))
     for eje, cerca in zonas:
         alto, ancho = (3 * N + 2, 10) if eje == "x" else (10, 3 * N + 2)
         z = _zona_blanca(actual, alto, ancho, cerca)
@@ -1005,8 +1350,12 @@ def main():
                     help="color para el área sin imagen y la transparencia (por defecto: blanco)")
     ap.add_argument("--colores", help="lista de colores permitidos separados por coma (por defecto todos)")
     ap.add_argument("--mapa", help="tonos extra que deben ir a un color, p. ej. "
-                                   "\"250,200,170=crema;0,120,200=cian\"")
-    ap.add_argument("--tramado", action="store_true", help="tramado Floyd-Steinberg (más trazos)")
+                                   "\"250,200,170=crema;0,120,200=cian\" (en --tramado bayer no se aplica)")
+    ap.add_argument("--tramado", nargs="?", const="floyd", default=None,
+                    choices=["floyd", "atkinson", "bayer"],
+                    help="tramado para degradados y fotos (más trazos): floyd (Floyd-Steinberg, "
+                         "por defecto si se usa --tramado), atkinson (más limpio y con menos "
+                         "trazos) o bayer (trama ordenada)")
     ap.add_argument("--sin-limpiar-bordes", action="store_true",
                     help="no corregir los píxeles de mezcla en los bordes (antialiasing)")
     ap.add_argument("--pixelado", action="store_true", help="escalar con vecino más cercano (pixel art)")
@@ -1021,11 +1370,13 @@ def main():
     ap.add_argument("--sin-capas", action="store_true", help="no pintar por capas (más trazos)")
     ap.add_argument("--rematar", action="store_true",
                     help="asegurar el último píxel de cada trazo también en la primera ronda (más lento)")
-    ap.add_argument("--rondas", type=int, default=6, help="rondas de dibujo y corrección (por defecto 6)")
+    ap.add_argument("--rondas", type=int, default=10, help="rondas de dibujo y corrección (por defecto 10)")
     ap.add_argument("--lento", type=float, default=1.0, help="multiplica las pausas (p. ej. 2 si se salta muchos trazos; el script también las sube solo)")
     ap.add_argument("--volver", action="store_true", help="regresa al workspace anterior al terminar")
     ap.add_argument("--si", action="store_true", help="no pedir confirmación antes de dibujar")
-    ap.add_argument("--titulo", default="Ryujinx.*MARIO MAKER 2", help="regex del título de la ventana")
+    ap.add_argument("--titulo", default=("Ryujinx" if ES_WINDOWS else "Ryujinx.*MARIO MAKER 2"),
+                    help="regex del título de la ventana (por defecto 'Ryujinx' en Windows, "
+                         "'Ryujinx.*MARIO MAKER 2' en Linux)")
     args = ap.parse_args()
 
     if not args.diagnostico and not args.limpiar and not args.imagen and not args.calibrar:

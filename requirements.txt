@@ -4,6 +4,8 @@
 numpy>=2.5.4
 Pillow>=13.0.0
 python-xlib>=0.33; sys_platform == "linux"
+pywin32>=312; sys_platform == "win32"
+mss>=10.2.0; sys_platform == "win32"
 
 # Linux, dependencias del sistema (no se instalan con pip):
 #   - Sesión X11
@@ -11,4 +13,5 @@ python-xlib>=0.33; sys_platform == "linux"
 #   - i3-msg         (opcional: cambiar de workspace; viene con i3)
 #   En Arch: sudo pacman -S xdotool python-numpy python-pillow python-xlib
 #
-# Windows: no necesita nada más; el script usa la API de Windows con ctypes.
+# Windows: pywin32 y mss (se instalan con requirements.txt); el script captura la
+# ventana con PrintWindow y mueve el mouse con la API de Win32.
